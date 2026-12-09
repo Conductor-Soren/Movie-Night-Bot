@@ -1,0 +1,22 @@
+[Unit]
+Description=Discord Movie Night Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=moviebot
+Group=moviebot
+WorkingDirectory=/opt/movie-night-bot
+EnvironmentFile=/opt/movie-night-bot/.env
+ExecStart=/opt/movie-night-bot/.venv/bin/python /opt/movie-night-bot/bot.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/movie-night-bot/data
+
+[Install]
+WantedBy=multi-user.target
