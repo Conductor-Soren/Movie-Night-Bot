@@ -184,7 +184,7 @@ class EventCommands(commands.Cog):
             log.exception("Could not edit original announcement %s for event %s", message_id, event["id"])
 
     async def _notify_rsvps_when_started(self, guild: discord.Guild, event) -> None:
-        """Ping Going RSVPs in the discussion thread once the voice channel is open."""
+        """Ping Going RSVPs in the discussion thread once the Stage Channel is open."""
         existing = await self.bot.database.fetch_one(
             "SELECT 1 FROM event_notifications WHERE event_id = ? AND notification_key = 'rsvp_start_ping'",
             (event["id"],),
@@ -197,17 +197,17 @@ class EventCommands(commands.Cog):
             (event["id"], guild.id),
         )
         if fresh is None or not fresh["voice_channel_id"]:
-            log.warning("Cannot send RSVP start ping for event %s: voice channel is not open", event["id"])
+            log.warning("Cannot send RSVP start ping for event %s: Stage Channel is not open", event["id"])
             return
 
         voice_channel = guild.get_channel(int(fresh["voice_channel_id"]))
-        if not isinstance(voice_channel, discord.VoiceChannel):
+        if not isinstance(voice_channel, discord.StageChannel):
             try:
                 voice_channel = await self.bot.fetch_channel(int(fresh["voice_channel_id"]))
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 voice_channel = None
-        if not isinstance(voice_channel, discord.VoiceChannel):
-            log.warning("Cannot send RSVP start ping for event %s: voice channel unavailable", event["id"])
+        if not isinstance(voice_channel, discord.StageChannel):
+            log.warning("Cannot send RSVP start ping for event %s: Stage Channel unavailable", event["id"])
             return
 
         going = await self.bot.database.fetch_all(
@@ -216,7 +216,7 @@ class EventCommands(commands.Cog):
         )
         user_ids = [int(row["user_id"]) for row in going]
         mentions = " ".join(f"<@{user_id}>" for user_id in user_ids)
-        content = f"🎬 **{fresh['movie_title']} is starting now!** The voice channel is open: {voice_channel.mention}"
+        content = f"🎬 **{fresh['movie_title']} is starting now!** The Stage Channel is open: {voice_channel.mention}"
         if mentions:
             content += f"\n{mentions}"
 
@@ -324,7 +324,7 @@ class EventCommands(commands.Cog):
             "Movie Night is configured. Members can use `/movie submit` in "
             f"{movie_channel.mention}, and official movie announcements will appear in that same channel. "
             f"The live schedule will appear in {schedule_channel.mention}."
-            + (f" Temporary movie voice channels will be created under {voice_category.name}." if voice_category else " Existing voice category setting was left unchanged.")
+            + (f" Temporary movie Stage Channels will be created under {voice_category.name}." if voice_category else " Existing voice category setting was left unchanged.")
             + (f" The {submission_ping_role.mention} role will be pinged for new submissions." if submission_ping_role else "")
             + (f" The {scheduled_ping_role.mention} role will be pinged when movies are scheduled." if scheduled_ping_role else ""),
             ephemeral=True,
@@ -552,7 +552,17 @@ class EventCommands(commands.Cog):
                 embed.url = event["imdb_url"]
                 embed.add_field(name="IMDb", value=f"[View movie details]({event['imdb_url']})", inline=False)
             if event["poster_path"]:
-                embed.set_thumbnail(url=poster_url(event["poster_path"]))
+                embed.set_image(url=poster_url(event["poster_path"]))
+            rsvp_counts = await self.bot.database.fetch_one(
+                "SELECT COUNT(*) AS going FROM rsvps WHERE event_id = ? AND response = 'GOING'",
+                (event["id"],),
+            )
+            going_count = int(rsvp_counts["going"] or 0) if rsvp_counts else 0
+            embed.add_field(
+                name="Going",
+                value=f"{going_count} {'person' if going_count == 1 else 'people'}",
+                inline=True,
+            )
             embed.set_footer(text="This product uses the TMDB API but is not endorsed or certified by TMDB.")
             await message.edit(embed=embed, view=RSVPView(self.bot, int(event["id"])))
             thread = guild.get_thread(int(event["discussion_thread_id"])) if event["discussion_thread_id"] else None
@@ -717,14 +727,14 @@ class EventCommands(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         voice_channel = guild.get_channel(int(event["voice_channel_id"])) if event["voice_channel_id"] else None
-        if event["voice_channel_id"] and not isinstance(voice_channel, discord.VoiceChannel):
+        if event["voice_channel_id"] and not isinstance(voice_channel, discord.StageChannel):
             try:
                 fetched = await self.bot.fetch_channel(int(event["voice_channel_id"]))
-                voice_channel = fetched if isinstance(fetched, discord.VoiceChannel) else None
+                voice_channel = fetched if isinstance(fetched, discord.StageChannel) else None
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 voice_channel = None
 
-        if not isinstance(voice_channel, discord.VoiceChannel):
+        if not isinstance(voice_channel, discord.StageChannel):
             await self.bot.database.execute(
                 "UPDATE events SET voice_channel_id = NULL, voice_channel_created_at_utc = NULL, "
                 "empty_since_utc = NULL, updated_at_utc = ? WHERE id = ? AND status = 'SCHEDULED'",
@@ -733,14 +743,14 @@ class EventCommands(commands.Cog):
             runtime = self.bot.get_cog("EventRuntime")
             if runtime is None:
                 await interaction.followup.send(
-                    "The event runtime is unavailable, so I couldn't open the voice channel. The movie was not started.",
+                    "The event runtime is unavailable, so I couldn't open the Stage Channel. The movie was not started.",
                     ephemeral=True,
                 )
                 return
             try:
                 await runtime.create_event_voice_channel(event)
             except (discord.Forbidden, discord.HTTPException):
-                log.exception("Could not create the voice channel while starting event %s", event_id)
+                log.exception("Could not create the Stage Channel while starting event %s", event_id)
 
             refreshed = await self.bot.database.fetch_one(
                 "SELECT * FROM events WHERE id = ? AND guild_id = ?",
@@ -748,17 +758,38 @@ class EventCommands(commands.Cog):
             )
             if refreshed and refreshed["voice_channel_id"]:
                 candidate = guild.get_channel(int(refreshed["voice_channel_id"]))
-                if not isinstance(candidate, discord.VoiceChannel):
+                if not isinstance(candidate, discord.StageChannel):
                     try:
                         fetched = await self.bot.fetch_channel(int(refreshed["voice_channel_id"]))
-                        candidate = fetched if isinstance(fetched, discord.VoiceChannel) else None
+                        candidate = fetched if isinstance(fetched, discord.StageChannel) else None
                     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                         candidate = None
                 voice_channel = candidate
 
-        if not isinstance(voice_channel, discord.VoiceChannel):
+        if not isinstance(voice_channel, discord.StageChannel):
             await interaction.followup.send(
-                "I couldn't verify that the Movie Night voice channel is open. The event was not started, and no RSVP ping was sent. Check the bot's Manage Channels permission and try again.",
+                "I couldn't verify that the Movie Night Stage Channel is open. The event was not started, and no RSVP ping was sent. Check the bot's Manage Channels permission and try again.",
+                ephemeral=True,
+            )
+            return
+
+        # Opening the Stage happens only when the assigned host starts the event.
+        # The channel-level host overwrite was applied when the channel was created.
+        try:
+            instance = getattr(voice_channel, "instance", None)
+            if instance is None:
+                await voice_channel.create_instance(
+                    topic=event["movie_title"],
+                    privacy_level=discord.PrivacyLevel.guild_only,
+                    send_start_notification=False,
+                )
+            else:
+                await instance.edit(topic=event["movie_title"])
+        except (discord.Forbidden, discord.HTTPException):
+            log.exception("Could not open Stage instance for event %s", event_id)
+            await interaction.followup.send(
+                "I created the Stage Channel, but Discord wouldn't let me open the Stage. "
+                "The event was not started. Check the bot's Manage Channels permission.",
                 ephemeral=True,
             )
             return
@@ -787,7 +818,7 @@ class EventCommands(commands.Cog):
         await self.refresh_schedule(interaction.guild_id)
         await self._refresh_control_message(guild, event_id, "ACTIVE", interaction.message)
         await interaction.followup.send(
-            f"🎬 **{event['movie_title']}** is now marked as started. The voice channel is open. Remember to start your Discord screen share manually.",
+            f"🎬 **{event['movie_title']}** is now marked as started. The Stage Channel is open. Remember to start your Discord screen share manually.",
             ephemeral=True,
         )
 
@@ -822,7 +853,7 @@ class EventCommands(commands.Cog):
         await self.refresh_schedule(interaction.guild_id)
         await self._refresh_control_message(interaction.guild, event_id, "COMPLETED", interaction.message)
         await interaction.response.send_message(
-            "The event is marked complete. Its temporary voice channel will be deleted after it has been empty for one minute.",
+            "The event is marked complete. Its temporary Stage Channel will be deleted after it has been empty for one minute.",
             ephemeral=True,
         )
 
@@ -887,10 +918,10 @@ class EventCommands(commands.Cog):
             if voice is None:
                 try:
                     fetched = await self.bot.fetch_channel(int(event["voice_channel_id"]))
-                    voice = fetched if isinstance(fetched, discord.VoiceChannel) else None
+                    voice = fetched if isinstance(fetched, discord.StageChannel) else None
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     voice = None
-            if isinstance(voice, discord.VoiceChannel) and not voice.members:
+            if isinstance(voice, discord.StageChannel) and not voice.members:
                 try:
                     await voice.delete(reason=f"Cancelled Movie Night #{event_id}")
                     await self.bot.database.execute(
@@ -899,8 +930,8 @@ class EventCommands(commands.Cog):
                         (utc_now_iso(), event_id),
                     )
                 except (discord.Forbidden, discord.HTTPException):
-                    log.exception("Could not delete voice channel for cancelled event %s", event_id)
-            elif not isinstance(voice, discord.VoiceChannel):
+                    log.exception("Could not delete Stage Channel for cancelled event %s", event_id)
+            elif not isinstance(voice, discord.StageChannel):
                 await self.bot.database.execute(
                     "UPDATE events SET voice_channel_id = NULL, empty_since_utc = NULL, "
                     "updated_at_utc = ? WHERE id = ?",
@@ -909,7 +940,7 @@ class EventCommands(commands.Cog):
 
         await self.refresh_schedule(interaction.guild.id)
         await interaction.response.send_message(
-            f"Movie Night #{event_id} was cancelled. Its original announcement was updated. Any occupied voice channel will be cleaned up after everyone leaves.",
+            f"Movie Night #{event_id} was cancelled. Its original announcement was updated. Any occupied Stage Channel will be cleaned up after everyone leaves.",
             ephemeral=True,
         )
 
@@ -994,7 +1025,8 @@ class EventCommands(commands.Cog):
         if metadata.get("metadata_title"):
             embed.add_field(name="IMDb match", value=metadata["metadata_title"][:200], inline=True)
         if metadata.get("poster_path"):
-            embed.set_thumbnail(url=poster_url(metadata.get("poster_path")))
+            embed.set_image(url=poster_url(metadata.get("poster_path")))
+        if imdb_url:
             embed.set_footer(text="This product uses the TMDB API but is not endorsed or certified by TMDB.")
         elif imdb_url and not getattr(self.bot.settings, "tmdb_api_token", ""):
             embed.add_field(name="Poster", value="Not available: TMDB API token is not configured.", inline=False)
@@ -1091,7 +1123,8 @@ class EventCommands(commands.Cog):
             embed.url = event["imdb_url"]
             embed.add_field(name="IMDb", value=f"[View movie details]({event['imdb_url']})", inline=False)
         if event["poster_path"]:
-            embed.set_thumbnail(url=poster_url(event["poster_path"]))
+            embed.set_image(url=poster_url(event["poster_path"]))
+        embed.add_field(name="Going", value="0 people", inline=True)
         embed.set_footer(text="This product uses the TMDB API but is not endorsed or certified by TMDB.")
         scheduled_role_id = settings["scheduled_ping_role_id"]
         scheduled_role = (
@@ -1187,58 +1220,68 @@ class EventCommands(commands.Cog):
 
         active_rows = await self.bot.database.fetch_all(
             """SELECT id, movie_title, start_at_utc, timezone, duration_minutes,
-                      assigned_host_id, discussion_thread_id
+                      assigned_host_id, discussion_thread_id, poster_path
                FROM events WHERE guild_id = ? AND status = 'ACTIVE'
                ORDER BY actual_start_at_utc ASC""",
             (guild_id,),
         )
         upcoming_rows = await self.bot.database.fetch_all(
             """SELECT id, movie_title, start_at_utc, timezone, duration_minutes,
-                      assigned_host_id, discussion_thread_id
+                      assigned_host_id, discussion_thread_id, poster_path
                FROM events WHERE guild_id = ? AND status = 'SCHEDULED' AND start_at_utc IS NOT NULL
                ORDER BY start_at_utc ASC""",
             (guild_id,),
         )
-        embed = discord.Embed(
+
+        # Discord allows up to 10 embeds in one message. Use one compact embed
+        # per event so each movie can have its own poster thumbnail beside its details.
+        embeds = [discord.Embed(
             title="🎬 Movie Night Schedule",
             color=discord.Color.blurple(),
             description="Currently active movies and upcoming scheduled Movie Nights.",
-        )
-        if active_rows:
-            for event in active_rows[:10]:
+        )]
+        event_rows = [(event, True) for event in active_rows] + [(event, False) for event in upcoming_rows]
+        visible_rows = event_rows[:9]
+
+        if not visible_rows:
+            embeds[0].add_field(
+                name="Movie Nights",
+                value="No movies are currently active or scheduled.",
+                inline=False,
+            )
+        else:
+            for event, is_active in visible_rows:
                 host = f"<@{event['assigned_host_id']}>" if event["assigned_host_id"] else "Not assigned"
                 discussion = (
-                    f"\\n[Join the discussion](https://discord.com/channels/{guild_id}/{event['discussion_thread_id']})"
+                    f"\n[Join the discussion](https://discord.com/channels/{guild_id}/{event['discussion_thread_id']})"
                     if event["discussion_thread_id"] else ""
                 )
-                embed.add_field(
-                    name=f"🟢 LIVE · {event['movie_title']} · #{event['id']}",
-                    value=f"Host: {host} · Planned duration: {event['duration_minutes']} minutes{discussion}",
-                    inline=False,
-                )
-        else:
-            embed.add_field(name="Currently active movies", value="No movies are currently active.", inline=False)
+                if is_active:
+                    name = f"🟢 LIVE · {event['movie_title']} · #{event['id']}"
+                    details = f"**Status:** Currently playing\n**Host:** {host}\n**Planned duration:** {event['duration_minutes']} minutes{discussion}"
+                    color = discord.Color.green()
+                else:
+                    local_start = datetime.fromisoformat(event["start_at_utc"]).astimezone(ZoneInfo(event["timezone"]))
+                    name = f"📅 {event['movie_title']} · #{event['id']}"
+                    details = (
+                        f"**When:** {discord.utils.format_dt(local_start, style='F')}\n"
+                        f"**Host:** {host}\n**Duration:** {event['duration_minutes']} minutes{discussion}"
+                    )
+                    color = discord.Color.blurple()
 
-        if upcoming_rows:
-            for event in upcoming_rows[:15]:
-                local_start = datetime.fromisoformat(event["start_at_utc"]).astimezone(ZoneInfo(event["timezone"]))
-                host = f"<@{event['assigned_host_id']}>" if event["assigned_host_id"] else "Not assigned"
-                discussion = (
-                    f"\\n[Join the discussion](https://discord.com/channels/{guild_id}/{event['discussion_thread_id']})"
-                    if event["discussion_thread_id"] else ""
-                )
-                embed.add_field(
-                    name=f"📅 Upcoming · {event['movie_title']} · #{event['id']}",
-                    value=(
-                        f"{discord.utils.format_dt(local_start, style='F')}\\n"
-                        f"Host: {host} · Duration: {event['duration_minutes']} minutes{discussion}"
-                    ),
-                    inline=False,
-                )
-        else:
-            embed.add_field(name="Upcoming movies", value="No upcoming movies are scheduled.", inline=False)
+                item_embed = discord.Embed(title=name, description=details, color=color)
+                image = poster_url(event["poster_path"])
+                if image:
+                    item_embed.set_thumbnail(url=image)
+                embeds.append(item_embed)
 
-        embed.set_footer(text=f"Last updated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
+        if len(event_rows) > len(visible_rows):
+            embeds[0].add_field(
+                name="More scheduled movies",
+                value=f"Showing {len(visible_rows)} of {len(event_rows)} events. Use `/movie upcoming` for the full list.",
+                inline=False,
+            )
+        embeds[0].set_footer(text=f"Last updated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
 
         message_id = settings["schedule_message_id"]
         message = None
@@ -1251,13 +1294,13 @@ class EventCommands(commands.Cog):
                 log.exception("Could not fetch schedule message in guild %s", guild_id)
                 return
         if message is None:
-            message = await channel.send(embed=embed)
+            message = await channel.send(embeds=embeds)
             await self.bot.database.execute(
                 "UPDATE guild_settings SET schedule_message_id = ? WHERE guild_id = ?",
                 (message.id, guild_id),
             )
         else:
-            await message.edit(embed=embed)
+            await message.edit(embeds=embeds)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:

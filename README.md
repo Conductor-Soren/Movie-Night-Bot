@@ -1,3 +1,12 @@
+
+### Stage Channel requirements
+
+- The Discord server must have Community enabled because Stage Channels are a Community feature.
+- The bot needs permission to manage channels and create/manage Stage instances in the configured voice category. Its role must be high enough to manage the temporary channel.
+- The bot creates a temporary Stage Channel 10 minutes before the event. It applies moderator permissions directly to the assigned host on that one channel only. It does not edit the host role, the Movie Organizer role, or `@everyone` server-wide permissions.
+- Other members receive audience access on the temporary Stage Channel and can request to speak. The host receives channel-scoped Stage moderator permissions and speaker access.
+- The Stage itself opens when the assigned host uses `/movie start event_id`, with the movie title as the Stage topic.
+
 # Movie Night Bot
 
 A Discord bot for proposing, approving, scheduling, and hosting community movie nights.
@@ -27,7 +36,7 @@ For optional movie posters, set `TMDB_API_TOKEN` in `.env` to a TMDB API Read Ac
 
 ## Commands
 
-- `/movie configure` - configure the organizer role, combined public Movie Night channel, review channel, schedule channel, timezone, and optional voice-channel category (server administrator)
+- `/movie configure` - configure the organizer role, combined public Movie Night channel, review channel, schedule channel, timezone, and optional stage-channel category (server administrator)
 - `/movie submit` - submit a movie proposal in the configured submissions channel
 - `/movie upcoming` - show scheduled events
 - `/movie start event_id` - assigned host marks their event as started
@@ -41,16 +50,16 @@ For optional movie posters, set `TMDB_API_TOKEN` in `.env` to a TMDB API Read Ac
 3. The bot publishes the announcement, creates its public discussion thread, and adds RSVP buttons.
 4. Members can press the Going button to RSVP.
 5. The bot sends reminders approximately 30 and 10 minutes before the start.
-6. The bot creates a temporary voice channel 10 minutes before the event. If the bot was offline at that point, it creates the channel when it next sees the active event.
-7. The assigned host uses `/movie start event_id`. Once the voice channel is confirmed open, the bot pings only members who RSVP'd Going in the discussion thread. The host manually starts Discord Go Live/screen sharing.
+6. The bot creates a temporary Stage Channel 10 minutes before the event. If the bot was offline at that point, it creates the channel when it next sees the active event.
+7. The assigned host uses `/movie start event_id`. The bot opens the Stage with the movie title as its topic, then pings only members who RSVP'd Going in the discussion thread. The host manually starts Discord Go Live/screen sharing.
 8. The assigned host uses `/movie end event_id` when the event is over. The bot does not force-end the stream.
-9. Once an active/completed event's temporary voice channel is empty, a 1-minute cleanup countdown begins. Rejoining resets the countdown.
+9. Once an active/completed event's temporary Stage Channel is empty, a 1-minute cleanup countdown begins. Rejoining resets the countdown.
 
 The schedule channel displays currently active movies first, followed by upcoming scheduled movies. The bot edits the original announcement message when an event starts or ends. The event worker checks every 30 seconds and restores pending work from SQLite after restarts. RSVP controls are persistent across restarts.
 
 ## Cancellation
 
-Organizers can use `/movie cancel event_id reason` for a scheduled event. The bot marks the event cancelled, updates its announcement, archives its discussion thread, removes it from the live schedule, and stops its scheduled reminders. It deletes the temporary voice channel immediately only if nobody is connected.
+Organizers can use `/movie cancel event_id reason` for a scheduled event. The bot marks the event cancelled, updates its announcement, archives its discussion thread, removes it from the live schedule, and stops its scheduled reminders. It deletes the temporary Stage Channel immediately only if nobody is connected.
 
 ## Data
 
@@ -71,10 +80,11 @@ Organizers can use **Confirm Proposal** to accept the submitter's proposed date,
 
 This release hardens the existing event lifecycle without changing the normal Movie Night workflow.
 
-- Starting an event now verifies that its temporary voice channel exists before marking the event active or notifying Going RSVPs.
-- If the stored voice-channel ID points to a deleted channel, the bot clears the stale reference and can create a replacement.
+- Starting an event verifies its temporary Stage Channel, opens a Stage instance with the movie title as its topic, then marks the event active and notifies Going RSVPs.
+- The assigned host receives Stage moderator permissions only through a member-specific overwrite on that temporary Stage Channel. The server's roles and server-wide permissions are not modified. Other members join as audience and can request to speak.
+- If the stored stage-channel ID points to a deleted channel, the bot clears the stale reference and can create a replacement.
 - The original announcement is updated for cancellation as well as start and completion.
-- Cancelling an event closes its discussion thread and cleans up its temporary voice channel. If members are still connected, cleanup waits until the channel has been empty for the configured one-minute grace period.
+- Cancelling an event closes its discussion thread and cleans up its temporary Stage Channel. If members are still connected, cleanup waits until the channel has been empty for the configured one-minute grace period.
 - Empty-channel cleanup and scheduled/active event processing isolate failures per event, so one broken event does not stop the rest of the worker cycle.
 - Planned-end notices are retried if Discord cannot accept the message.
 - On startup, the bot repairs active/completed/cancelled announcement statuses and refreshes the persistent schedule message.
@@ -82,9 +92,9 @@ This release hardens the existing event lifecycle without changing the normal Mo
 The bot still does not automatically end a movie when its planned duration expires. It notifies the host, who chooses when to end the event.
 
 
-### Phase 5.1.1: Single voice-channel announcement
+### Phase 5.1.1: Single stage-channel announcement
 
-Temporary voice-channel creation is now silent. The discussion thread receives its single voice-channel announcement when the assigned host starts the movie, together with the Going RSVP mentions. This avoids posting one message when the channel is created and a second message when the movie starts.
+Temporary stage-channel creation is now silent. The discussion thread receives its single stage-channel announcement when the assigned host starts the movie, together with the Going RSVP mentions. This avoids posting one message when the channel is created and a second message when the movie starts.
 
 
 ## Phase 5.2: Organizer management commands
@@ -104,7 +114,7 @@ These commands do not edit events that are already active, completed, or cancell
 The persistent control message in each Movie Night discussion thread now includes six buttons:
 
 **Lifecycle row**
-- Start: assigned host only; opens/verifies the voice channel, marks the event active, updates the announcement, and pings Going RSVPs.
+- Start: assigned host only; opens/verifies the Stage Channel, marks the event active, updates the announcement, and pings Going RSVPs.
 - End: assigned host only; ends the event and updates the original announcement.
 - Cancel: organizer only; opens the cancellation-reason modal.
 

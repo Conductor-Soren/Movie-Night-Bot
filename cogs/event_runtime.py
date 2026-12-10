@@ -39,7 +39,9 @@ class RSVPView(discord.ui.View):
             return
 
         event = await self.bot.database.fetch_one(
-            "SELECT status FROM events WHERE id = ? AND guild_id = ?",
+            """SELECT status, announcement_channel_id, announcement_message_id,
+                      discussion_thread_id
+               FROM events WHERE id = ? AND guild_id = ?""",
             (self.event_id, interaction.guild_id),
         )
         if event is None or event["status"] != "SCHEDULED":
@@ -60,10 +62,65 @@ class RSVPView(discord.ui.View):
             (self.event_id,),
         )
         going_count = int(counts["going"] or 0) if counts else 0
-        await interaction.response.send_message(
-            f"Your RSVP is recorded: **Going**. Current responses: **{going_count} going**.",
-            ephemeral=True,
-        )
+
+        # Try to add the member to the event's public discussion thread.
+        # The RSVP itself remains saved even if Discord denies this operation.
+        thread_joined = False
+        thread_error = None
+        if event["discussion_thread_id"]:
+            try:
+                thread = interaction.guild.get_thread(int(event["discussion_thread_id"]))
+                if thread is None:
+                    fetched = await self.bot.fetch_channel(int(event["discussion_thread_id"]))
+                    thread = fetched if isinstance(fetched, discord.Thread) else None
+                if isinstance(thread, discord.Thread):
+                    if thread.archived:
+                        await thread.edit(archived=False)
+                    await thread.add_user(interaction.user)
+                    thread_joined = True
+                else:
+                    thread_error = "I couldn't find the discussion thread."
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                log.warning("Could not add RSVP user %s to event %s thread: %s", interaction.user.id, self.event_id, exc)
+                thread_error = "Discord wouldn't let me add you to the discussion thread."
+
+        # Update the original announcement in place so its Going count stays current.
+        announcement_updated = False
+        try:
+            channel_id = event["announcement_channel_id"]
+            message_id = event["announcement_message_id"]
+            if channel_id and message_id:
+                channel = interaction.guild.get_channel(int(channel_id))
+                if channel is None:
+                    channel = await self.bot.fetch_channel(int(channel_id))
+                if isinstance(channel, discord.TextChannel):
+                    message = await channel.fetch_message(int(message_id))
+                    if message.embeds:
+                        embed = discord.Embed.from_dict(message.embeds[0].to_dict())
+                        field_index = next(
+                            (i for i, field in enumerate(embed.fields)
+                             if field.name.casefold() == "going"),
+                            None,
+                        )
+                        value = f"{going_count} {'person' if going_count == 1 else 'people'}"
+                        if field_index is None:
+                            embed.add_field(name="Going", value=value, inline=True)
+                        else:
+                            embed.set_field_at(field_index, name="Going", value=value, inline=True)
+                        await message.edit(embed=embed)
+                        announcement_updated = True
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            log.warning("Could not update Going count for event %s: %s", self.event_id, exc)
+
+        message = f"Your RSVP is recorded: **Going**. **{going_count}** {'person is' if going_count == 1 else 'people are'} going."
+        if thread_joined:
+            message += " You've been added to the discussion thread."
+        elif thread_error:
+            message += f" {thread_error}"
+        if not announcement_updated:
+            message += " The announcement count couldn't be refreshed, but your RSVP is saved."
+        await interaction.response.send_message(message, ephemeral=True)
+
 
 
 class EventRuntime(commands.Cog):
@@ -159,7 +216,7 @@ class EventRuntime(commands.Cog):
                 log.exception("Scheduled-event processing failed for event %s", event["id"])
 
     async def reconcile_voice_channel(self, event) -> None:
-        """Clear stale database references when a temporary voice channel was deleted."""
+        """Clear stale database references when a temporary Stage Channel was deleted."""
         channel_id = event["voice_channel_id"]
         if not channel_id:
             if event["voice_channel_created_at_utc"]:
@@ -182,12 +239,12 @@ class EventRuntime(commands.Cog):
                 channel = None
             except (discord.Forbidden, discord.HTTPException):
                 log.exception(
-                    "Could not verify voice channel %s for event %s",
+                    "Could not verify Stage Channel %s for event %s",
                     channel_id, event["id"],
                 )
                 return
 
-        if isinstance(channel, discord.VoiceChannel):
+        if isinstance(channel, discord.StageChannel):
             return
 
         await self.bot.database.execute(
@@ -196,7 +253,7 @@ class EventRuntime(commands.Cog):
             (iso_now(), event["id"], channel_id),
         )
         log.warning(
-            "Cleared missing voice-channel reference %s for event %s",
+            "Cleared missing stage-channel reference %s for event %s",
             channel_id, event["id"],
         )
 
@@ -256,20 +313,54 @@ class EventRuntime(commands.Cog):
         )
         category = guild.get_channel(int(settings["voice_category_id"])) if settings and settings["voice_category_id"] else None
         safe_name = "".join(ch for ch in event["movie_title"].lower().replace(" ", "-") if ch.isalnum() or ch == "-")[:70]
-        channel = await guild.create_voice_channel(
+        host = guild.get_member(int(event["assigned_host_id"])) if event["assigned_host_id"] else None
+        if host is None and event["assigned_host_id"]:
+            try:
+                host = await guild.fetch_member(int(event["assigned_host_id"]))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                host = None
+        if host is None:
+            log.error("Cannot create Stage Channel for event %s: assigned host is unavailable", event["id"])
+            return
+
+        # Start with the category's complete permission-overwrite set so
+        # verification roles and any other category access rules are retained.
+        # These are copied onto this channel; the category and server roles are
+        # never modified.
+        overwrites = dict(category.overwrites) if isinstance(category, discord.CategoryChannel) else {}
+
+        # Keep the category's view/connect decisions intact. Only apply the
+        # Stage audience controls here: everyone joins as listeners and may
+        # request to speak, subject to the category's existing access rules.
+        everyone_overwrite = overwrites.get(guild.default_role, discord.PermissionOverwrite())
+        everyone_overwrite.speak = False
+        everyone_overwrite.request_to_speak = True
+        overwrites[guild.default_role] = everyone_overwrite
+
+        # Grant Stage moderator capabilities to the assigned host only.
+        # Deliberately do not override view_channel/connect: those remain
+        # governed by the copied category permissions and verification roles.
+        host_overwrite = overwrites.get(host, discord.PermissionOverwrite())
+        host_overwrite.speak = True
+        host_overwrite.manage_channels = True
+        host_overwrite.mute_members = True
+        host_overwrite.move_members = True
+        overwrites[host] = host_overwrite
+        channel = await guild.create_stage_channel(
             name=f"movie-{safe_name or event['id']}",
             category=category if isinstance(category, discord.CategoryChannel) else None,
-            reason=f"Temporary voice channel for Movie Night #{event['id']}",
+            overwrites=overwrites,
+            reason=f"Temporary Stage Channel for Movie Night #{event['id']}",
         )
         changed = await self.bot.database.execute(
             "UPDATE events SET voice_channel_id = ?, voice_channel_created_at_utc = ?, updated_at_utc = ? WHERE id = ? AND voice_channel_id IS NULL AND voice_channel_created_at_utc IS NULL AND status IN ('SCHEDULED', 'ACTIVE')",
             (channel.id, iso_now(), iso_now(), event["id"]),
         )
         if not changed:
-            await channel.delete(reason="Duplicate event voice channel cleanup")
+            await channel.delete(reason="Duplicate event Stage Channel cleanup")
             return
-        # Channel creation is intentionally silent. The start notification in
-        # the discussion thread announces the channel once, when the host starts.
+        # The Stage Channel is created ahead of time but remains unopened until
+        # the assigned host starts the event.
 
     async def process_active_events(self) -> None:
         rows = await self.bot.database.fetch_all(
@@ -343,7 +434,7 @@ class EventRuntime(commands.Cog):
         for event in rows:
             guild = self.bot.get_guild(int(event["guild_id"]))
             channel = guild.get_channel(int(event["voice_channel_id"])) if guild else None
-            if isinstance(channel, discord.VoiceChannel) and len(channel.members) == 0 and not event["empty_since_utc"]:
+            if isinstance(channel, discord.StageChannel) and len(channel.members) == 0 and not event["empty_since_utc"]:
                 await self.bot.database.execute(
                     "UPDATE events SET empty_since_utc = ?, updated_at_utc = ? WHERE id = ?",
                     (iso_now(), iso_now(), event["id"]),
@@ -381,24 +472,24 @@ class EventRuntime(commands.Cog):
                         channel = None
                     except (discord.Forbidden, discord.HTTPException):
                         log.exception(
-                            "Could not inspect empty voice channel for event %s", event["id"]
+                            "Could not inspect empty Stage Channel for event %s", event["id"]
                         )
                         continue
 
-                if isinstance(channel, discord.VoiceChannel) and channel.members:
+                if isinstance(channel, discord.StageChannel) and channel.members:
                     await self.bot.database.execute(
                         "UPDATE events SET empty_since_utc = NULL, updated_at_utc = ? WHERE id = ?",
                         (iso_now(), event["id"]),
                     )
                     continue
 
-                if isinstance(channel, discord.VoiceChannel):
+                if isinstance(channel, discord.StageChannel):
                     try:
                         await channel.delete(
                             reason=f"Empty Movie Night channel cleanup for event #{event['id']}"
                         )
                     except (discord.Forbidden, discord.HTTPException):
-                        log.exception("Could not delete empty voice channel %s", channel.id)
+                        log.exception("Could not delete empty Stage Channel %s", channel.id)
                         continue
 
                 await self.bot.database.execute(
@@ -406,7 +497,7 @@ class EventRuntime(commands.Cog):
                     "empty_since_utc = NULL, updated_at_utc = ? WHERE id = ?",
                     (iso_now(), event["id"]),
                 )
-                log.info("Cleaned up temporary voice channel for event %s", event["id"])
+                log.info("Cleaned up temporary Stage Channel for event %s", event["id"])
             except Exception:
                 log.exception("Empty-channel cleanup failed for event %s", event["id"])
 
@@ -422,7 +513,7 @@ class EventRuntime(commands.Cog):
         )
         for event in rows:
             channel = member.guild.get_channel(int(event["voice_channel_id"]))
-            if not isinstance(channel, discord.VoiceChannel):
+            if not isinstance(channel, discord.StageChannel):
                 continue
             if event["status"] not in {"ACTIVE", "COMPLETED", "CANCELLED"}:
                 continue
